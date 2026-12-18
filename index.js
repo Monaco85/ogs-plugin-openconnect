@@ -9,6 +9,61 @@ const device = { isConnected: false, isReady: false };
 let currentClub = null;
 let activeSocket = null;
 
+// Upper bound for one buffered message. Real OpenConnect payloads are well under 1 KB.
+const MAX_BUFFER_LENGTH = 64 * 1024;
+
+/**
+ * TCP is a stream: one 'data' event can hold part of a JSON object, exactly
+ * one, or several back to back (clients don't have to send a delimiter).
+ * Splits off every complete top-level {...} object and returns the
+ * unfinished remainder to be kept for the next chunk.
+ */
+function extractJsonObjects(buffer) {
+  const messages = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+  let consumed = 0;
+
+  for (let i = 0; i < buffer.length; i++) {
+    const char = buffer[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (depth === 0) {
+      // anything between objects (newlines, stray bytes) is skipped
+      if (char === '{') {
+        start = i;
+        depth = 1;
+      } else {
+        consumed = i + 1;
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      depth++;
+    } else if (char === '}') {
+      depth--;
+      if (depth === 0) {
+        messages.push(buffer.slice(start, i + 1));
+        consumed = i + 1;
+        start = -1;
+      }
+    }
+  }
+  return { messages, rest: buffer.slice(consumed) };
+}
+
 function sendPlayerInformation() {
   const response = {
     Code: 201,
@@ -44,10 +99,23 @@ const server = network.createServer((socket) => {
   // send player update on connect
   sendPlayerInformation();
 
+  // Data received so far that doesn't form a complete JSON object yet
+  let pending = '';
+
   socket.on('data', (data) => {
+    pending += data.toString('utf8');
+    const { messages, rest } = extractJsonObjects(pending);
+    pending = rest;
+    if (pending.length > MAX_BUFFER_LENGTH) {
+      logging.error('Discarding oversized incomplete OpenConnect payload');
+      pending = '';
+    }
+    messages.forEach(handlePayload);
+  });
+
+  function handlePayload(payloadStr) {
     try {
       // Parse the incoming JSON payload from the launch monitor
-      const payloadStr = data.toString('utf8');
       const obj = JSON.parse(payloadStr);
 
       if (obj.ShotDataOptions) {
@@ -88,11 +156,9 @@ const server = network.createServer((socket) => {
         }
       }
     } catch (error) {
-      // Due to TCP streaming, chunks could arrive fragmented. 
-      // A robust implementation would buffer data until a full JSON object is formed.
       logging.error(`Error processing OpenConnect payload: ${error.message}`);
     }
-  });
+  }
 
   socket.on('close', () => {
     logging.info('Launch monitor socket closed');
